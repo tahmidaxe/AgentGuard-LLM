@@ -31,7 +31,7 @@
   </tr>
 </table>
 
-The Python gateway enforces channel policies and stores signed message contexts and audit records in SQLite. The placement controller selects inspection points and adapts them as traffic changes.
+The Python gateway enforces channel policies and stores signed message contexts and audit records in SQLite. The placement controller selects inspection points and adapts them as traffic changes. The Envoy/Go prototype and attack harness behind the paper’s results are outside this repository.
 
 ## Paper and citation
 
