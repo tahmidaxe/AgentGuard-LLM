@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: detector
+  namespace: agentguard
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {agentguard-role: detector}
+  template:
+    metadata:
+      labels: {agentguard-role: detector}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: detector
+          image: agentguard-detector:0.1.1
+          args:
+            - detector
+            - --bind=0.0.0.0
+            - --weights=/weights
+            - --ca=/identity/ca.crt
+            - --cert=/identity/detector.crt
+            - --key=/identity/detector.key
+          ports:
+            - {containerPort: 8444, name: tls}
+          readinessProbe:
+            tcpSocket: {port: tls}
+            periodSeconds: 10
+          env:
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - {name: TRANSFORMERS_OFFLINE, value: "1"}
+            - {name: HF_HOME, value: /tmp/huggingface}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: "4", memory: 32Gi, nvidia.com/gpu: "1"}
+            limits: {cpu: "16", memory: 80Gi, nvidia.com/gpu: "1"}
+          volumeMounts:
+            - {name: weights, mountPath: /weights, readOnly: true}
+            - {name: identity, mountPath: /identity, readOnly: true}
+            - {name: temporary, mountPath: /tmp}
+      volumes:
+        - name: weights
+          persistentVolumeClaim: {claimName: detector-weights, readOnly: true}
+        - name: identity
+          secret: {secretName: agentguard-detector-tls, defaultMode: 288}
+        - name: temporary
+          emptyDir: {sizeLimit: 4Gi}

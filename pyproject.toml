@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentguard-reference"
+version = "0.1.1"
+description = "Reference implementation of the AgentGuard communication plane"
+requires-python = ">=3.12"
+dependencies = ["cryptography>=44,<50", "PyYAML>=6.0.2,<7"]
+
+[project.optional-dependencies]
+models = ["transformers>=4.51,<5", "accelerate>=1.6,<2", "torch>=2.6,<3"]
+
+[project.scripts]
+agentguard = "agentguard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

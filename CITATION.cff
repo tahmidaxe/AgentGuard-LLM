@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the AgentGuard repository and identify the revision you used."
+type: software
+title: "AgentGuard INFOCOM Reference Implementation"
+version: 0.1.1
+authors:
+  - given-names: "Md Tahmid"
+    family-names: "Rashid"
+repository-code: "https://github.com/tahmidaxe/agentguard-infocom"
+keywords:
+  - "LLM agents"
+  - "zero trust"
+  - "provenance"
+  - "inspection placement"
