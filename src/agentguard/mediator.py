@@ -92,16 +92,30 @@ class Mediator:
         return None, parents
 
     def emit(self, actor: str, flow: str, edge_name: str, request: str, body: dict) -> dict:
-        node = self._node(actor)
-        identifier(flow, "flow id")
+        edge = self._channel(actor, edge_name)
+        if actor in self.policy.managed_memories:
+            raise Forbidden("managed memory replies must reference a delivered read")
+        return self._emit(flow, edge, request, body)
+
+    def _channel(self, actor, edge_name):
+        self._node(actor)
         identifier(edge_name, "edge name")
-        identifier(request, "request id")
         edge = self.policy.edges.get(edge_name)
         if edge is None or edge.source != actor:
             raise Forbidden("workload is not the configured channel sender")
+        return edge
+
+    def _emit(self, flow, edge, request, body, *, read_message=None, stored_parent=None):
+        actor, edge_name = edge.source, edge.name
+        node = self._node(actor)
+        identifier(flow, "flow id")
+        identifier(request, "request id")
         rule = self.policy.rules[edge_name]
         payload = decode(rule, body, self.policy.max_message_bytes)
-        request_hash = digest(canonical([edge_name, digest(payload.encoded)]))
+        request_fields = [edge_name, digest(payload.encoded)]
+        if read_message is not None:
+            request_fields.append(read_message)
+        request_hash = digest(canonical(request_fields))
         evidence = None
         for _ in range(3):
             with self.state.transaction(write=False) as connection:
@@ -122,35 +136,40 @@ class Mediator:
                 count = connection.execute("SELECT COUNT(*) FROM messages WHERE flow=?", (flow,)).fetchone()[0]
                 if count >= self.policy.max_messages_per_flow:
                     raise Conflict("flow message limit reached")
+                if stored_parent is not None and all(parent["id"] != stored_parent["id"] for parent in parents):
+                    parents.append(stored_parent)
                 label = Label.join(node, (Label.decode(parent["label"]) for parent in parents))
                 if applied:
                     label = label.observe(applied.flagged, applied.rates)
                 return self._commit_message(
-                    connection, flow, request, request_hash, edge, payload, parents, label, revision, applied
+                    connection, flow, request, request_hash, edge, payload, parents, label, revision, applied,
+                    read_message=read_message,
                 )
         raise Unavailable("placement changed while the message was inspected")
 
     def _commit_message(self, connection, flow, request, request_hash, edge,
-                        payload: Payload, parents, label: Label, revision, evidence: Evidence | None):
+                        payload: Payload, parents, label: Label, revision, evidence: Evidence | None,
+                        *, read_message=None):
         rule = self.policy.rules[edge.name]
         body = payload.encoded
         missing = payload.required - label.capabilities
-        reason = "allowed"
+        required_actions = {}
         if label.floor >= self.policy.detector.threshold:
-            action, reason = Action.QUARANTINE, "taint_threshold"
-        elif missing and (not rule.reviewer or not missing <= rule.review_grants):
-            action, reason = Action.QUARANTINE, "missing_capability"
-        elif label.sensitivity > rule.max_sensitivity:
-            action, reason = rule.on_sensitive, "sensitivity_ceiling"
-            if action is Action.REDACT:
-                body = redact(rule)
-                label = replace(label, sensitivity=rule.redact_to)
-                if missing or rule.always_review:
-                    action, reason = Action.GATE, "review_required_after_redaction"
-        elif rule.always_review or missing:
-            action, reason = Action.GATE, "review_required"
-        else:
-            action = Action.PASS
+            required_actions[rule.on_taint] = "taint_threshold"
+        if missing:
+            remediable = rule.reviewer is not None and missing <= rule.review_grants
+            action = Action.GATE if remediable else Action.QUARANTINE
+            required_actions.setdefault(action, "missing_capability")
+        if label.sensitivity > rule.max_sensitivity:
+            required_actions.setdefault(rule.on_sensitive, "sensitivity_ceiling")
+        if rule.always_review:
+            required_actions.setdefault(Action.GATE, "review_required")
+        actions = (Action.QUARANTINE, Action.GATE, Action.REDACT)
+        action = next((required for required in actions if required in required_actions), Action.PASS)
+        reason = required_actions.get(action, "allowed")
+        if action is not Action.QUARANTINE and Action.REDACT in required_actions:
+            body = redact(rule)
+            label = replace(label, sensitivity=min(label.sensitivity, rule.redact_to))
         reviewer = rule.reviewer if action is Action.GATE else None
         if reviewer:
             pending = connection.execute(
@@ -171,6 +190,8 @@ class Mediator:
             "action": action.value, "reason": reason, "revision": revision, "reviewer": reviewer,
             "detector": evidence.encode() if evidence else None,
         }
+        if read_message is not None:
+            frame["memory_read"] = read_message
         self._insert(connection, frame, request, body if status != "blocked" else None)
         self.state.append(connection, "message_decision", frame)
         if status == "blocked":
@@ -226,12 +247,72 @@ class Mediator:
             self._flow(connection, row["flow"])
             frame = self.state.read_frame(row)
             if not row["delivered"]:
+                if self.policy.rules[frame["edge"]].memory_operations:
+                    self._consume_memory(connection, frame, row["body"])
                 connection.execute("UPDATE messages SET delivered=1 WHERE id=?", (message,))
                 self.state.append(connection, "message_delivered", {
                     "flow": frame["flow"], "message": message, "recipient": actor,
                 })
             return {"message": message, "flow": frame["flow"], "edge": frame["edge"],
                     "operation": frame["operation"], "body": parse_json(row["body"])}
+
+    def _memory_command(self, frame, body):
+        rule = self.policy.rules[frame["edge"]]
+        command = decode(rule, parse_json(body), self.policy.max_message_bytes).memory
+        if command is None:
+            raise Invalid("message does not contain a managed memory operation")
+        return command
+
+    def _consume_memory(self, connection, frame, body):
+        command = self._memory_command(frame, body)
+        store, message = frame["target"], frame["id"]
+        if command.mode == "write":
+            connection.execute(
+                "INSERT INTO memory_items VALUES(?, ?, ?) ON CONFLICT(node, item_key) "
+                "DO UPDATE SET write_message=excluded.write_message", (store, command.key, message),
+            )
+            self.state.append(connection, "memory_written", {"store": store, "version": message})
+        else:
+            row = connection.execute(
+                "SELECT write_message FROM memory_items WHERE node=? AND item_key=?", (store, command.key),
+            ).fetchone()
+            version = row["write_message"] if row else None
+            connection.execute("INSERT INTO memory_reads VALUES(?, ?)", (message, version))
+            self.state.append(connection, "memory_read_bound", {
+                "store": store, "request": message, "version": version,
+            })
+
+    def memory_reply(self, actor: str, message: str, edge_name: str, request: str) -> dict:
+        identifier(message, "read message id")
+        edge = self._channel(actor, edge_name)
+        if actor not in self.policy.managed_memories:
+            raise Forbidden("workload is not a managed memory store")
+        with self.state.transaction(write=False) as connection:
+            read_row = connection.execute(
+                "SELECT m.*, r.write_message FROM memory_reads r JOIN messages m ON m.id=r.request_message "
+                "WHERE m.id=? AND m.recipient=? AND m.delivered=1", (message, actor),
+            ).fetchone()
+            if read_row is None:
+                raise Forbidden("managed memory read unavailable")
+            read = self.state.read_frame(read_row)
+            if read["source"] != edge.target:
+                raise Forbidden("memory result must return to the requesting workload")
+            read_command = self._memory_command(read, read_row["body"])
+            if read_command.mode != "read":
+                raise Invalid("memory reply requires a read operation")
+            version = read_row["write_message"]
+            stored = None
+            body = {"key": read_command.key, "found": version is not None}
+            if version is not None:
+                row = connection.execute("SELECT * FROM messages WHERE id=? AND delivered=1", (version,)).fetchone()
+                if row is None:
+                    raise Invalid("stored memory version is unavailable")
+                stored = self.state.read_frame(row)
+                write = self._memory_command(stored, row["body"])
+                if stored["target"] != actor or write.mode != "write" or write.key != read_command.key:
+                    raise Invalid("stored memory version does not match the read")
+                body["value"] = write.value
+        return self._emit(read["flow"], edge, request, body, read_message=message, stored_parent=stored)
 
     def list_reviews(self, actor: str, limit: int) -> list[dict]:
         with self.state.transaction(write=False) as connection:
@@ -255,7 +336,7 @@ class Mediator:
             raise Conflict("review is no longer pending")
         label = Label.decode(frame["label"])
         original_level = frame.get("review", {}).get("prior_sensitivity", label.sensitivity)
-        if original_level > self._node(actor).sensitivity:
+        if original_level > self._node(actor).clearance:
             raise Forbidden("reviewer clearance is below the message sensitivity")
         return row, frame, label
 
@@ -318,7 +399,7 @@ class Mediator:
             source = self.state.read_frame(row)
             label = Label.decode(source["label"])
             rule = self.policy.rules[source["edge"]]
-            if not rule.checkpoint or label.sensitivity > reviewer.sensitivity:
+            if not rule.checkpoint or label.sensitivity > reviewer.clearance:
                 raise Forbidden("checkpoint is outside the reviewer's replay policy")
             if self._flow(connection, source["flow"], active=False)["status"] != "revoked":
                 raise Conflict("only a revoked flow can be replayed")

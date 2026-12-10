@@ -33,11 +33,11 @@ def synthetic_topology(agent_count: int = 24) -> dict:
         }
 
     for node in agents:
-        add_node(node, "A", grants=["fixture.read"])
+        add_node(node, "A", grants=["fixture.read", "fixture.write"])
     for index in range(11):
         add_node(f"tool{index:02d}", "T", sink_weight=4 + index % 3)
     for index in range(6):
-        add_node(f"memory{index:02d}", "M", sink_weight=2)
+        add_node(f"memory{index:02d}", "M", grants=["fixture.read"], sink_weight=2)
     for index in range(2):
         add_node(f"human{index}", "H", grants=["fixture.read", "flow.replay", "node.thaw"],
                  sensitivity="restricted", sink_weight=1)
@@ -55,7 +55,10 @@ def synthetic_topology(agent_count: int = 24) -> dict:
         add_edge(f"result{index:02d}", name, node, 0.58)
     for index in range(6):
         name, node = f"memory{index:02d}", agents[(index * 4 + 2) % agent_count]
-        add_edge(f"retrieve{index:02d}", node, name, 0.56, codec="mcp", operation="search", grant="fixture.read")
+        edge = f"retrieve{index:02d}"
+        add_edge(edge, node, name, 0.56, codec="mcp", operation="search", grant="fixture.read",
+                 memory_operations={"search": "read", "store": "write"})
+        edges[edge]["operations"]["store"] = ["fixture.write"]
         add_edge(f"document{index:02d}", name, node, 0.44)
     for index in range(2):
         add_edge(f"gate{index}", agents[(index * 12 + 3) % agent_count], f"human{index}", 0.12)
@@ -69,7 +72,7 @@ def synthetic_topology(agent_count: int = 24) -> dict:
         flows[f"workflow{index}"] = {"edges": route, "latency_ms": 4.5}
     return {
         "version": 1, "sensitivity": ["public", "internal", "restricted"],
-        "capabilities": ["fixture.read", "flow.replay", "node.thaw"],
+        "capabilities": ["fixture.read", "fixture.write", "flow.replay", "node.thaw"],
         "budget": 9 + agent_count / 3, "nodes": nodes, "edges": edges,
         "seeds": {"ingress0": 3, "ingress1": 3, "ingress2": 4},
         "flows": flows, "limits": {"freeze_after": 12, "max_messages_per_flow": 256},

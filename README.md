@@ -30,6 +30,8 @@
   </tr>
 </table>
 
+This repository is a Python reference implementation of the mediation rules, inspection placement, and online adaptation. The Envoy/Go prototype and attack harness behind the paper’s results are outside this repository. The prototype’s signed header had a median size of 142 bytes, and its provenance records averaged 180 bytes. This implementation stores signed message contexts and audit records in SQLite.
+
 ## Paper and citation
 
 > **Towards a Zero-Trust Communication Plane for Networked LLM Agent Systems**
@@ -213,11 +215,11 @@ The runner checks the CUDA detector, an mTLS gateway with remote inspection, and
 
 ### 4. Adapt and verify provenance
 
-The live controller opens the same local database. It warm-starts from stored evidence and observes new posteriors after committing each placement revision.
+The live controller opens the same local database. It observes detector evidence after committing each placement revision and learns every five seconds by default. It reruns the full placement solver every 30 seconds or when drift exceeds the configured threshold. Managed memory writes preserve the stored value’s signed label across flows. [Placement and memory semantics](docs/protocol.md)
 
 ```bash
 agentguard adapt --policy "$AG_RUN/topology.yaml" --state "$AG_RUN/state/provenance.db" \
-  --signing-key "$AG_RUN/pki/audit.key" --slots 8 --interval 30 --rounds 10
+  --signing-key "$AG_RUN/pki/audit.key" --slots 8 --interval 5 --resolve-interval 30 --rounds 10
 agentguard audit-export --policy "$AG_RUN/topology.yaml" --state "$AG_RUN/state/provenance.db" \
   --signing-key "$AG_RUN/pki/audit.key" --output "$AG_RUN/results/audit.jsonl"
 agentguard audit-verify --input "$AG_RUN/results/audit.jsonl" --public-key "$AG_RUN/pki/audit.pub"
@@ -232,7 +234,7 @@ The [deployment guide](docs/deployment.md) covers building the container images,
 | Module | Responsibility |
 | --- | --- |
 | policy, domain, codecs | Typed graph, YAML compiler, label joins, Bayesian update, and operation parsing |
-| mediator, network | mTLS identities, durable messages, reviews, quarantine, replay, and workload SDK |
+| mediator, network | mTLS identities, durable messages, cross-flow memory, reviews, quarantine, replay, and workload SDK |
 | store, crypto | SQLite transactions, private Ed25519 contexts, signed provenance, and development PKI |
 | placement, adaptation | Live-arc sampling, two-pass CELF, exact and ranked baselines, and online placement |
 | detection, models | Detector cascade, private inference transport, and local Transformer models |

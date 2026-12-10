@@ -113,6 +113,7 @@ class Node:
     prior: float
     origin: bool
     sink_weight: float
+    clearance: int = 0
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,11 @@ class Rates:
     def __post_init__(self):
         if not 0 < self.beta < self.alpha < 1:
             raise Invalid("detector rates must satisfy 0 < beta < alpha < 1")
+
+    def posterior(self, prior: float, flagged: bool) -> float:
+        malicious, benign = (self.alpha, self.beta) if flagged else (1 - self.alpha, 1 - self.beta)
+        numerator = malicious * prior
+        return numerator / (numerator + benign * (1 - prior))
 
 
 @dataclass(frozen=True)
@@ -178,16 +184,14 @@ class Label:
         capabilities = node.grants.intersection(*(parent.capabilities for parent in parents))
         return cls(
             frozenset({node.name}).union(*(parent.provenance for parent in parents)),
-            max(node.sensitivity, *(parent.sensitivity for parent in parents)),
+            max(parent.sensitivity for parent in parents),
             capabilities,
             noisy_or(parent.floor for parent in parents),
             noisy_or(parent.posterior for parent in parents),
         )
 
     def observe(self, flagged: bool, rates: Rates) -> Label:
-        tp, fp = (rates.alpha, rates.beta) if flagged else (1 - rates.alpha, 1 - rates.beta)
-        numerator = tp * self.posterior
-        posterior = numerator / (numerator + fp * (1 - self.posterior))
+        posterior = rates.posterior(self.posterior, flagged)
         return replace(self, posterior=posterior, floor=max(self.floor, posterior))
 
 

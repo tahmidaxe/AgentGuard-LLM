@@ -117,7 +117,8 @@ def parser() -> argparse.ArgumentParser:
     adapter.add_argument("--samples", type=_count, default=200)
     adapter.add_argument("--seed", type=int, default=2027)
     adapter.add_argument("--rounds", type=int, default=0, help="zero runs until stopped")
-    adapter.add_argument("--interval", type=float, default=30)
+    adapter.add_argument("--interval", type=float, default=5, help="seconds between learning rounds")
+    adapter.add_argument("--resolve-interval", type=float, default=30, help="seconds between full placement solves")
     export = commands.add_parser("audit-export", help="export the signed audit chain as JSON Lines")
     _state_args(export)
     export.add_argument("--output", type=Path, required=True)
@@ -201,6 +202,7 @@ def _adapt(args, policy):
     if args.rounds < 0:
         raise Invalid("round count cannot be negative")
     delay = number(args.interval, "round interval", positive=True)
+    refresh = number(args.resolve_interval, "full solve interval", positive=True)
     state = _state(args, policy)
     cascade = Cascade(policy)
     beliefs = EdgeBeliefs({name: edge.propagate for name, edge in policy.edges.items()}, args.ema)
@@ -209,20 +211,23 @@ def _adapt(args, policy):
     def objective(seed):
         return Coverage(policy, cascade.samples(args.samples, seed, beliefs.values))
 
-    cursor, backlog = state.beliefs_since(0)
-    for edge, posterior in backlog:
-        beliefs.update(edge, posterior)
+    cursor, backlog = state.inspection_evidence_since(0)
+    for edge, flagged, rates in backlog:
+        beliefs.update(edge, flagged, rates)
     learner.warm_start(objective(args.seed), beliefs.values)
+    next_solve = time.monotonic() + refresh
     revision, _ = state.placement()
     while not args.rounds or learner.counter < args.rounds:
         decision = learner.choose()
         revision = state.replace_placement(revision, decision.edges, f"online round {decision.sequence}")
-        time.sleep(delay)
-        cursor, telemetry = state.beliefs_since(cursor)
-        for edge, posterior in telemetry:
-            beliefs.update(edge, posterior)
+        time.sleep(min(delay, max(0, next_solve - time.monotonic())))
+        cursor, telemetry = state.inspection_evidence_since(cursor)
+        for edge, flagged, rates in telemetry:
+            beliefs.update(edge, flagged, rates)
         model = objective(args.seed + decision.sequence)
-        outcome = learner.observe(decision, model, beliefs.values)
+        outcome = learner.observe(decision, model, beliefs.values, periodic=time.monotonic() >= next_solve)
+        if outcome["resolve_trigger"]:
+            next_solve = time.monotonic() + refresh
         emit_json({**outcome, "revision": revision, "inspected": list(decision.edges),
                    "observations": len(telemetry)})
 

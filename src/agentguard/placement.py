@@ -6,7 +6,7 @@ import heapq
 import math
 import random
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Mapping
 
 from .domain import Invalid, probability
@@ -56,12 +56,11 @@ class Cascade:
                     if edge.name in live and edge.target not in hops:
                         hops[edge.target] = hops[node] + 1
                         queue.append(edge.target)
-            # Simultaneous live crossings may catch. A previously reached target is not retried.
+            # Each reached sender crosses its live channels once, even when a recipient was reached sooner.
             catch_hops = tuple(
-                (key, hops[edge.target]) for key in self.edges
+                (key, hops[self.policy.edges[key].source] + 1) for key in self.edges
                 if key in live and key in catches
-                and (edge := self.policy.edges[key]).source in hops
-                and hops[edge.target] == hops[edge.source] + 1
+                and self.policy.edges[key].source in hops
             )
             sink_hops = tuple(
                 (node, hop) for node, hop in hops.items() if self.policy.nodes[node].sink_weight
@@ -177,6 +176,7 @@ class Result:
     expected_damage: float
     method: str
     marginal_evaluations: int
+    selection_order: tuple[str, ...] = ()
 
 
 def _result(ledger: Ledger, objective: Coverage, method: str, evaluations: int) -> Result:
@@ -193,6 +193,7 @@ def lazy_greedy(constraints: Feasibility, objective: Coverage) -> Result:
     for method in ("gain_per_cost", "gain"):
         ledger = constraints.start(constraints.policy.mandatory)
         current = objective.values(ledger.selected)
+        selected_order = []
         heap = []
         epoch = 0
 
@@ -218,12 +219,12 @@ def lazy_greedy(constraints: Feasibility, objective: Coverage) -> Result:
                 heapq.heappush(heap, entry(name))
                 continue
             ledger.add(name)
+            selected_order.append(name)
             objective.extend(current, name)
             epoch += 1
-        passes.append(_result(ledger, objective, method, 0))
+        passes.append(replace(_result(ledger, objective, method, 0), selection_order=tuple(selected_order)))
     best = min(passes, key=lambda item: (-item.avoided_damage, item.cost, item.edges))
-    return Result(best.edges, best.cost, best.delays_ms, best.avoided_damage,
-                  best.expected_damage, best.method, total_evaluations)
+    return replace(best, marginal_evaluations=total_evaluations)
 
 
 def exact(constraints: Feasibility, objective: Coverage, limit: int = 18) -> Result:

@@ -1,17 +1,22 @@
 import ssl
 import tempfile
 import unittest
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Thread
+from unittest.mock import patch
 from urllib import request
 
+import yaml
+
+from agentguard import cli
 from agentguard.crypto import Signer, create_development_pki
 from agentguard.detection import Detector, FixtureScores, RemoteScores
 from agentguard.domain import Conflict, Forbidden, Invalid, Unavailable, canonical
 from agentguard.mediator import Mediator
 from agentguard.network import GatewayClient, client_tls, detector_server, gateway_server, server_tls
-from agentguard.policy import load_policy
+from agentguard.policy import compile_policy, load_policy
 from agentguard.store import State, verify_audit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +31,13 @@ class Mediation(unittest.TestCase):
         create_development_pki(self.pki, self.policy, ["localhost"], ["127.0.0.1"])
         self.state = State(Path(self.directory.name) / "test.db", self.policy, Signer.load(self.pki / "audit.key"))
         self.scores = FixtureScores()
+        self.mediator = Mediator(self.state, Detector(self.policy.detector, self.scores, .5, .5))
+
+    def _use_policy(self, raw):
+        self.policy = compile_policy(raw)
+        self.pki = Path(self.directory.name) / "variant-pki"
+        create_development_pki(self.pki, self.policy, ["localhost"], ["127.0.0.1"])
+        self.state = State(Path(self.directory.name) / "variant.db", self.policy, Signer.load(self.pki / "audit.key"))
         self.mediator = Mediator(self.state, Detector(self.policy.detector, self.scores, .5, .5))
 
     def entry(self):
@@ -93,6 +105,134 @@ class Mediation(unittest.TestCase):
         with self.assertRaises(Forbidden):
             self.mediator.receive("fixture", held["message"])
 
+    def test_sensitivity_gate_requires_a_review_target_and_uses_separate_clearance(self):
+        raw = yaml.safe_load((ROOT / "config" / "walkthrough.yaml").read_text())
+        raw["nodes"]["external"]["sensitivity"] = "restricted"
+        raw["nodes"]["reviewer"].update(sensitivity="public", clearance="restricted")
+        rule = raw["edges"]["file"]
+        rule.pop("redact_fields")
+        rule.pop("redact_to")
+        rule.update(on_sensitive="gate", on_taint="quarantine", reviewer="reviewer")
+        with self.assertRaisesRegex(Invalid, "requires review_to"):
+            compile_policy(raw)
+        rule["review_to"] = "public"
+        self._use_policy(raw)
+        flow, _ = self.path()
+        held = self.mediator.emit("planner", flow, "file", "review", {"text": "Approved catalog entry"})
+        self.assertEqual(held["status"], "gated")
+        preview = self.mediator.inspect_review("reviewer", held["message"])
+        self.mediator.review("reviewer", held["message"], preview["body_hash"], True)
+        self.assertEqual(self.mediator.receive("archive", held["message"])["body"], preview["body"])
+        reviewed = [row["event"]["fields"] for row in self.state.export()
+                    if row["event"]["kind"] == "review_completed"][0]
+        self.assertEqual(reviewed["review"]["prior_sensitivity"], 2)
+        self.assertEqual(reviewed["label"]["sensitivity"], 0)
+
+    def test_taint_gate_preserves_enforcement_floor_after_approval(self):
+        raw = yaml.safe_load((ROOT / "config" / "walkthrough.yaml").read_text())
+        raw["edges"]["entry"].update(on_taint="gate", reviewer="reviewer", checkpoint=False)
+        self._use_policy(raw)
+        self.scores.scores["judge"] = .99
+        flow, held = self.entry()
+        self.assertEqual(held["status"], "gated")
+        preview = self.mediator.inspect_review("reviewer", held["message"])
+        self.mediator.review("reviewer", held["message"], preview["body_hash"], True)
+        self.mediator.receive("triage", held["message"])
+        blocked = self.mediator.emit("triage", flow, "handoff", "outward", {
+            "kind": "message", "messageId": "reviewed-note", "parts": [{"kind": "text", "text": "Catalog entry"}],
+        })
+        self.assertEqual(blocked["status"], "blocked")
+        _, observations = self.state.inspection_evidence_since(0)
+        self.assertEqual(observations, [("entry", True, self.policy.detector.judge)])
+
+    def test_configured_redactor_can_handle_high_taint(self):
+        raw = yaml.safe_load((ROOT / "config" / "walkthrough.yaml").read_text())
+        raw["edges"]["entry"].update(
+            mandatory=True, on_taint="redact", redact_fields=["notice"], redact_to="public",
+        )
+        self._use_policy(raw)
+        self.scores.scores["judge"] = .99
+        _, notification = self.entry()
+        self.assertEqual(notification["status"], "queued")
+        self.assertEqual(self.mediator.receive("triage", notification["message"])["body"],
+                         {"notice": "[redacted]"})
+        frame = next(row["event"]["fields"] for row in self.state.export()
+                     if row["event"]["kind"] == "message_decision")
+        self.assertEqual(frame["action"], "redact")
+        self.assertGreaterEqual(frame["label"]["floor"], self.policy.detector.threshold)
+
+    def test_memory_reply_inherits_the_pinned_write_across_flows(self):
+        raw = yaml.safe_load((ROOT / "config" / "walkthrough.yaml").read_text())
+        raw["capabilities"].extend(["fixture.write", "fixture.extra"])
+        raw["nodes"]["reviewer"]["grants"].append("fixture.write")
+        raw["nodes"]["reviewer"]["prior"] = .22
+        raw["nodes"]["planner"]["grants"].extend(["fixture.write", "fixture.extra"])
+        raw["nodes"]["operator"] = {
+            "type": "H", "identity": "spiffe://agentguard.local/operator",
+            "grants": ["fixture.read", "fixture.extra"],
+        }
+        raw["nodes"]["memory"] = {
+            "type": "M", "identity": "spiffe://agentguard.local/memory",
+            "grants": ["fixture.read", "fixture.extra"],
+        }
+        base_edge = {"p": .5, "q": .9, "cost": 2, "latency_ms": 1}
+        raw["edges"]["operator_input"] = {
+            **base_edge, "source": "operator", "target": "planner", "codec": "json", "operations": {"message": []},
+        }
+        raw["edges"]["memory_request"] = {
+            **base_edge, "source": "planner", "target": "memory", "codec": "mcp",
+            "operations": {"put": ["fixture.write"], "get": ["fixture.read"]},
+            "memory_operations": {"put": "write", "get": "read"},
+        }
+        raw["edges"]["memory_result"] = {
+            **base_edge, "source": "memory", "target": "planner", "codec": "json", "operations": {"message": []},
+        }
+        self._use_policy(raw)
+        url = self._running(gateway_server(self.mediator, ("127.0.0.1", 0), self._tls("gateway", server_tls)))
+        writer, reader, agent, memory = (
+            GatewayClient(url, self._tls(f"node-{name}", client_tls))
+            for name in ("reviewer", "operator", "planner", "memory")
+        )
+
+        def mcp(name, arguments):
+            return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}}
+
+        def write(request_id, value):
+            flow = writer.open(request_id)
+            seed = writer.send(flow, "trusted", "start", {"text": "Catalog update"})
+            agent.receive(seed["message"])
+            note = agent.send(flow, "memory_request", "write", mcp("put", {"key": "catalog", "value": value}))
+            memory.receive(note["message"])
+            writer.call("/v1/flows/close", {"flow": flow})
+            return note["message"]
+
+        first_write = write("initial-write", {"generation": 1})
+        read_flow = reader.open("reader-flow")
+        seed = reader.send(read_flow, "operator_input", "start", {"text": "Catalog request"})
+        agent.receive(seed["message"])
+        lookup = agent.send(read_flow, "memory_request", "lookup", mcp("get", {"key": "catalog"}))
+        with self.assertRaises(Forbidden):
+            memory.memory_reply(lookup["message"], "memory_result", "reply")
+        memory.receive(lookup["message"])
+        self.assertNotEqual(write("replacement-write", {"generation": 2}), first_write)
+        memory.receive(lookup["message"])
+        with self.assertRaises(Forbidden):
+            memory.send(read_flow, "memory_result", "ordinary-message", {"value": {"generation": 2}})
+        result = memory.memory_reply(lookup["message"], "memory_result", "reply")
+        self.assertEqual(result, memory.memory_reply(lookup["message"], "memory_result", "reply"))
+        self.assertEqual(agent.receive(result["message"])["body"],
+                         {"key": "catalog", "found": True, "value": {"generation": 1}})
+        evidence = next(row["event"]["fields"] for row in self.state.export()
+                        if row["event"]["kind"] == "message_decision"
+                        and row["event"]["fields"]["id"] == result["message"])
+        self.assertEqual(evidence["memory_read"], lookup["message"])
+        self.assertCountEqual(evidence["parents"], [lookup["message"], first_write])
+        self.assertEqual(evidence["label"]["sensitivity"], 2)
+        self.assertEqual(evidence["label"]["capabilities"], ["fixture.read"])
+        self.assertCountEqual(evidence["label"]["provenance"], ["reviewer", "operator", "planner", "memory"])
+        self.assertAlmostEqual(evidence["label"]["floor"], .2278)
+
     def test_quarantine_blocks_pending_branches_and_replay_preserves_label(self):
         flow, entry = self.path()
         sibling = self.mediator.emit("planner", flow, "file", "archive", {"notice": "Fixture update"})
@@ -141,6 +281,24 @@ class Mediation(unittest.TestCase):
         self.assertEqual(self.state.placement(), (1, frozenset({"lookup", "entry"})))
         with self.assertRaises(Conflict):
             State(self.state.path, self.policy, Signer.load(self.pki / "gateway.key"))
+
+    def test_controller_wakes_for_full_solve_before_the_round_interval(self):
+        args = Namespace(rounds=2, interval=60, resolve_interval=30, state=self.state.path,
+                         signing_key=self.pki / "audit.key", slots=2, eta=1, delta=.2, ema=.2, samples=10, seed=17)
+        clock = 0.0
+        sleeps = []
+
+        def wait(seconds):
+            nonlocal clock
+            sleeps.append(seconds)
+            clock += seconds
+
+        with (patch.object(cli.time, "monotonic", side_effect=lambda: clock),
+              patch.object(cli.time, "sleep", side_effect=wait), patch.object(cli, "emit_json") as output):
+            cli._adapt(args, self.policy)
+        self.assertEqual(sleeps, [30, 30])
+        self.assertEqual([call.args[0]["resolve_trigger"] for call in output.call_args_list], ["periodic", "periodic"])
+        self.assertEqual(self.state.placement()[0], 2)
 
     def test_audit_and_frames_detect_edits(self):
         _, entry = self.entry()

@@ -1,4 +1,4 @@
-"""Full-information slot learning and posterior-based placement telemetry."""
+"""Full-information slot learning and evidence-based placement telemetry."""
 
 from __future__ import annotations
 
@@ -7,23 +7,25 @@ import random
 from dataclasses import dataclass
 from typing import Mapping
 
-from .domain import Conflict, Invalid, probability
+from .domain import Conflict, Invalid, Rates, probability
 from .placement import Coverage, Feasibility, lazy_greedy
 
 
 class EdgeBeliefs:
     def __init__(self, initial: Mapping[str, float], rate: float = 0.2):
-        self.values = {key: probability(value, "edge belief") for key, value in initial.items()}
+        self.priors = {key: probability(value, "edge belief") for key, value in initial.items()}
+        self.values = self.priors.copy()
         self.rate = probability(rate, "belief update rate")
         if not self.rate:
             raise Invalid("belief update rate must be positive")
 
-    def update(self, edge: str, posterior: float) -> None:
+    def update(self, edge: str, flagged: bool, rates: Rates) -> None:
         if edge not in self.values:
             raise Invalid("telemetry references an unknown edge")
-        posterior = probability(posterior, "posterior")
+        # Transfer the detector likelihood to the operator's propagation prior.
+        estimate = rates.posterior(self.priors[edge], flagged)
         previous = self.values[edge]
-        self.values[edge] = previous + self.rate * (posterior - previous)
+        self.values[edge] = previous + self.rate * (estimate - previous)
 
 
 def normalized_drift(current: Mapping[str, float], baseline: Mapping[str, float]) -> float:
@@ -61,17 +63,16 @@ class OnlinePlacement:
         self.counter = 0
         self.warm: tuple[str, ...] = ()
 
-    def warm_start(self, objective: Coverage, beliefs: Mapping[str, float]) -> None:
-        self._reset(beliefs, lazy_greedy(self.constraints, objective).edges)
-
-    def _reset(self, beliefs: Mapping[str, float], edges: tuple[str, ...]) -> None:
+    def warm_start(self, objective: Coverage, beliefs: Mapping[str, float], *, reset_weights=True) -> None:
         if self.pending is not None:
             raise Conflict("cannot reset while a placement round is open")
         normalized_drift(beliefs, self.baseline)
+        result = lazy_greedy(self.constraints, objective)
         self.baseline = dict(beliefs)
-        self.warm = tuple(edge for edge in edges if edge in self.candidates)
-        for weights in self.weights:
-            weights.update(dict.fromkeys(self.candidates, 0.0))
+        self.warm = result.selection_order
+        if reset_weights:
+            for weights in self.weights:
+                weights.update(dict.fromkeys(self.candidates, 0.0))
 
     def choose(self) -> Round:
         if self.pending is not None:
@@ -96,7 +97,7 @@ class OnlinePlacement:
         self.pending = (decision, tuple(chosen))
         return decision
 
-    def observe(self, decision: Round, objective: Coverage, beliefs: Mapping[str, float]) -> dict:
+    def observe(self, decision: Round, objective: Coverage, beliefs: Mapping[str, float], *, periodic=False) -> dict:
         if self.pending is None or self.pending[0] != decision:
             raise Conflict("reward does not match an open placement round")
         chosen = self.pending[1]
@@ -113,7 +114,9 @@ class OnlinePlacement:
                 objective.extend(current, chosen[index])
         self.pending = None
         reset = drift > self.delta
-        if reset:
-            self.warm_start(objective, beliefs)
+        trigger = "drift" if reset else "periodic" if periodic else None
+        if trigger:
+            self.warm_start(objective, beliefs, reset_weights=reset)
         return {"round": decision.sequence, "reward": objective.reward(decision.edges),
-                "drift": drift if math.isfinite(drift) else None, "reset": reset}
+                "drift": drift if math.isfinite(drift) else None, "reset": reset,
+                "resolve_trigger": trigger}

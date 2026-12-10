@@ -149,6 +149,9 @@ def gateway_server(mediator: Mediator, bind, context, *, workers: int = 64, time
             if route == "/v1/messages/send":
                 fields = object_fields(data, {"flow", "edge", "request", "body"}, set(), "send message")
                 return mediator.emit(actor, fields["flow"], fields["edge"], fields["request"], fields["body"])
+            if route == "/v1/memory/reply":
+                fields = object_fields(data, {"message", "edge", "request"}, set(), "memory reply")
+                return mediator.memory_reply(actor, fields["message"], fields["edge"], fields["request"])
             if route in ("/v1/messages/inbox", "/v1/reviews/list"):
                 fields = object_fields(data, set(), {"limit"}, "list messages")
                 limit = bounded_int(fields.get("limit", 32), "list limit", 1, 128)
@@ -239,3 +242,6 @@ class GatewayClient:
 
     def receive(self, message: str):
         return self.call("/v1/messages/receive", {"message": message})
+
+    def memory_reply(self, message: str, edge: str, request_id: str):
+        return self.call("/v1/memory/reply", {"message": message, "edge": edge, "request": request_id})

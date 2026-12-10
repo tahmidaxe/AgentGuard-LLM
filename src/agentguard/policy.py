@@ -85,6 +85,7 @@ class Rule:
     operations: Mapping[str, frozenset[str]]
     max_sensitivity: int
     on_sensitive: Action
+    on_taint: Action
     redact_fields: tuple[str, ...]
     redact_to: int | None
     reviewer: str | None
@@ -92,6 +93,7 @@ class Rule:
     review_to: int | None
     always_review: bool
     checkpoint: bool
+    memory_operations: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -126,6 +128,7 @@ class Policy:
     max_pending_reviews: int
     detector: DetectorSettings
     fingerprint: str
+    managed_memories: frozenset[str] = frozenset()
 
     @property
     def mandatory(self) -> frozenset[str]:
@@ -173,7 +176,7 @@ def compile_policy(data: dict) -> Policy:
     for node_id, spec in object_fields(root["nodes"], set(), _keys(root["nodes"]), "nodes").items():
         identifier(node_id, "node name")
         spec = object_fields(spec, {"type", "identity"}, {
-            "grants", "sensitivity", "prior", "origin", "sink_weight",
+            "grants", "sensitivity", "clearance", "prior", "origin", "sink_weight",
         }, f"node {node_id}")
         try:
             kind = NodeKind(spec["type"])
@@ -191,11 +194,14 @@ def compile_policy(data: dict) -> Policy:
         assigned = grants(spec.get("grants", []))
         if (origin and not can_start) or (kind is NodeKind.INGRESS and assigned):
             raise Invalid(f"invalid origin privileges on node {node_id}")
+        source_level = sensitivity(spec.get("sensitivity", levels[0]))
+        clearance = sensitivity(spec["clearance"]) if "clearance" in spec else source_level
         nodes[node_id] = Node(
             node_id, kind, identity, assigned,
-            sensitivity(spec.get("sensitivity", levels[0])),
+            source_level,
             probability(spec.get("prior", 0.01), f"{node_id}.prior"), origin,
             number(spec.get("sink_weight", 0), f"{node_id}.sink_weight"),
+            clearance,
         )
     if not nodes:
         raise Invalid("policy must define nodes")
@@ -209,6 +215,7 @@ def compile_policy(data: dict) -> Policy:
         }, {
             "mandatory", "max_sensitivity", "on_sensitive", "redact_fields", "redact_to",
             "reviewer", "review_grants", "review_to", "always_review", "checkpoint",
+            "on_taint", "memory_operations",
         }, f"edge {edge_id}")
         source = nodes.get(identifier(spec["source"], "source node"))
         target = nodes.get(identifier(spec["target"], "target node"))
@@ -241,22 +248,25 @@ def compile_policy(data: dict) -> Policy:
             raise Invalid(f"invalid operation allowlist on {edge_id}")
         if kind in {"a2t", "a2m"} and any(not required for required in operations.values()):
             raise Invalid(f"every tool or memory operation requires a capability on {edge_id}")
-        try:
-            on_sensitive = Action(spec.get("on_sensitive", "quarantine"))
-        except ValueError as exc:
-            raise Invalid(f"invalid sensitivity action on {edge_id}") from exc
-        if on_sensitive not in (Action.REDACT, Action.GATE, Action.QUARANTINE):
-            raise Invalid(f"sensitivity action must be redact, gate or quarantine on {edge_id}")
+        memory_ops = object_fields(spec.get("memory_operations", {}), set(), set(operations), "memory operations")
+        if memory_ops and (kind != "a2m" or memory_ops.keys() != operations.keys()
+                           or any(mode not in ("read", "write") for mode in memory_ops.values())):
+            raise Invalid(f"managed memory edge {edge_id} must map each operation to read or write")
+        on_sensitive = _violation_action(spec.get("on_sensitive", "quarantine"), "on_sensitive", edge_id)
+        on_taint = _violation_action(spec.get("on_taint", "quarantine"), "on_taint", edge_id)
         redact_fields = identifiers(spec.get("redact_fields", []), "redaction field")
         redact_to = sensitivity(spec["redact_to"]) if "redact_to" in spec else None
         ceiling = sensitivity(spec.get("max_sensitivity", levels[-1]))
-        if on_sensitive is Action.REDACT:
+        if Action.REDACT in (on_sensitive, on_taint):
             if not redact_fields or redact_to is None or redact_to > ceiling or codec != "json":
                 raise Invalid(f"redaction on {edge_id} requires JSON fields and a safe target level")
         elif redact_fields or redact_to is not None:
             raise Invalid(f"unused redaction declaration on {edge_id}")
-        if (always_review or review_grants or review_to is not None or on_sensitive is Action.GATE) and not reviewer:
+        if (always_review or review_grants or review_to is not None
+                or Action.GATE in (on_sensitive, on_taint)) and not reviewer:
             raise Invalid(f"review policy on {edge_id} lacks a reviewer")
+        if on_sensitive is Action.GATE and review_to is None:
+            raise Invalid(f"sensitivity gate on {edge_id} requires review_to")
         if reviewer and not review_grants <= nodes[reviewer].grants:
             raise Invalid(f"review grants exceed reviewer authority on {edge_id}")
         if review_to is not None and review_to > ceiling:
@@ -274,11 +284,21 @@ def compile_policy(data: dict) -> Policy:
             or target.kind is NodeKind.HUMAN,
         )
         rules[edge_id] = Rule(
-            codec, MappingProxyType(operations), ceiling, on_sensitive, redact_fields, redact_to,
-            reviewer, review_grants, review_to, always_review, checkpoint,
+            codec, MappingProxyType(operations), ceiling, on_sensitive, on_taint, redact_fields, redact_to,
+            reviewer, review_grants, review_to, always_review, checkpoint, MappingProxyType(memory_ops),
         )
     if not edges:
         raise Invalid("policy must define edges")
+    managed_memories = frozenset(edge.target for edge in edges.values() if rules[edge.name].memory_operations)
+    channels = {(edge.source, edge.target) for edge in edges.values()}
+    for edge in edges.values():
+        rule = rules[edge.name]
+        if edge.target in managed_memories and not rule.memory_operations:
+            raise Invalid(f"all request edges into managed memory {edge.target} must declare memory_operations")
+        if edge.source in managed_memories and rule.codec != "json":
+            raise Invalid(f"managed memory reply edge {edge.name} must use the JSON codec")
+        if "read" in rule.memory_operations.values() and (edge.target, edge.source) not in channels:
+            raise Invalid(f"managed memory read edge {edge.name} needs a reply channel to its sender")
     seeds = {
         identifier(node_id, "seed"): number(weight, "seed weight", positive=True)
         for node_id, weight in object_fields(root["seeds"], set(), _keys(root["seeds"]), "seeds").items()
@@ -324,8 +344,14 @@ def compile_policy(data: dict) -> Policy:
         bounded_int(limits.get("max_pending_reviews", 32), "max_pending_reviews", 1, 1000),
         DetectorSettings(rates("fast"), rates("judge"), threshold, low, high,
                          bounded_int(detector.get("max_text_chars", 65536), "max_text_chars", 1, 1_048_576)),
-        digest(canonical(root)),
+        digest(canonical(root)), managed_memories,
     )
+
+
+def _violation_action(value, field: str, edge: str) -> Action:
+    if value not in ("redact", "gate", "quarantine"):
+        raise Invalid(f"{field} on {edge} must be redact, gate or quarantine")
+    return Action(value)
 
 
 def _keys(value) -> set:

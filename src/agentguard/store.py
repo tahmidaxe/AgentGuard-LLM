@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .crypto import Signer
-from .domain import Conflict, Invalid, canonical, digest, parse_json
+from .domain import Conflict, Invalid, Rates, canonical, digest, parse_json
 from .placement import Feasibility
 from .policy import Policy
 
@@ -56,6 +56,16 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS inbox ON messages(recipient, status, delivered, flow);
 CREATE INDEX IF NOT EXISTS lineage ON messages(flow, recipient, delivered);
 CREATE INDEX IF NOT EXISTS reviews ON messages(reviewer, status);
+CREATE TABLE IF NOT EXISTS memory_items (
+    node TEXT NOT NULL REFERENCES nodes(id),
+    item_key TEXT NOT NULL,
+    write_message TEXT NOT NULL REFERENCES messages(id),
+    PRIMARY KEY(node, item_key)
+);
+CREATE TABLE IF NOT EXISTS memory_reads (
+    request_message TEXT PRIMARY KEY REFERENCES messages(id),
+    write_message TEXT REFERENCES messages(id)
+);
 CREATE TABLE IF NOT EXISTS audit (
     sequence INTEGER PRIMARY KEY,
     previous TEXT NOT NULL,
@@ -155,14 +165,17 @@ class State:
                     "event": parse_json(row["entry"]), "hash": row["hash"], "signature": row["signature"],
                 }
 
-    def beliefs_since(self, sequence: int) -> tuple[int, list[tuple[str, float]]]:
+    def inspection_evidence_since(self, sequence: int) -> tuple[int, list[tuple[str, bool, Rates]]]:
         observations = []
         for row in self.export(after=sequence):
             sequence = row["sequence"]
             event = row["event"]
             if event["kind"] == "message_decision":
                 details = event["fields"]
-                observations.append((details["edge"], details["label"]["posterior"]))
+                if evidence := details.get("detector"):
+                    observations.append((
+                        details["edge"], evidence["flagged"], Rates(evidence["alpha"], evidence["beta"]),
+                    ))
         return sequence, observations
 
     def seal_frame(self, value: dict) -> tuple[bytes, str]:

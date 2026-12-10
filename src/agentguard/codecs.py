@@ -9,11 +9,19 @@ from .policy import Rule, object_fields
 
 
 @dataclass(frozen=True)
+class MemoryCommand:
+    mode: str
+    key: str
+    value: object = None
+
+
+@dataclass(frozen=True)
 class Payload:
     operation: str
     data: dict
     encoded: bytes
     required: frozenset[str]
+    memory: MemoryCommand | None = None
 
 
 def decode(rule: Rule, body: dict, limit: int) -> Payload:
@@ -22,6 +30,7 @@ def decode(rule: Rule, body: dict, limit: int) -> Payload:
     encoded = canonical(body)
     if len(encoded) > limit:
         raise Invalid("message exceeds configured size")
+    arguments = None
     if rule.codec == "openai-tool":
         fields = object_fields(body, {"type", "function"}, {"id"}, "tool call")
         if fields["type"] != "function":
@@ -45,6 +54,7 @@ def decode(rule: Rule, body: dict, limit: int) -> Payload:
         operation = identifier(params["name"], "MCP tool name")
         if not isinstance(params["arguments"], dict):
             raise Invalid("MCP tool arguments must be an object")
+        arguments = params["arguments"]
     elif rule.codec == "a2a":
         envelope = object_fields(body, {"kind", "messageId", "parts"}, set(), "A2A message")
         if envelope["kind"] != "message":
@@ -61,7 +71,12 @@ def decode(rule: Rule, body: dict, limit: int) -> Payload:
         operation = "message"
     if operation not in rule.operations:
         raise Invalid(f"operation {operation!r} is absent from the edge allowlist")
-    return Payload(operation, body, encoded, rule.operations[operation])
+    memory = None
+    if mode := rule.memory_operations.get(operation):
+        fields = {"key", "value"} if mode == "write" else {"key"}
+        arguments = object_fields(arguments, fields, set(), "managed memory arguments")
+        memory = MemoryCommand(mode, identifier(arguments["key"], "memory key"), arguments.get("value"))
+    return Payload(operation, body, encoded, rule.operations[operation], memory)
 
 
 def redact(rule: Rule) -> bytes:
