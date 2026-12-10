@@ -19,13 +19,15 @@ Isolate model context and untracked local state by flow. Use managed memory for 
 
 The database and signing key are trusted. Signed message contexts bind the body hash, envelope metadata, and labels. Exported audit records omit plaintext bodies but contain deployment metadata. The durable mailboxes and review queue store payloads. Apply storage encryption and retention according to deployment policy. Store verified audit heads independently and supply a pinned head using `audit-verify --expected-head` when checking for truncation.
 
-A delivery commits before the gateway sends its HTTPS response. Revocation stops later delivery transactions. A response already released can still arrive. Retrying the same receive is idempotent while the flow is active. SQLite WAL and compare-and-swap placement revisions let the controller and gateway share consistent local state.
+A delivery commits before the gateway sends its HTTPS response. Revocation stops later delivery transactions. A response already released can still arrive. A receive retry returns the same result while the recipient flow is active and any referenced memory version remains available. SQLite WAL and compare-and-swap placement revisions let the controller and gateway share consistent local state.
 
 ## Managed memory
 
-Declare `memory_operations` on every request edge into a managed memory node. The mapping associates each allowed operation with `write` or `read`. For example, an MCP edge can map `put` to `write` and `get` to `read`. The normal operation capability check applies to both. A write accepts `key` and a JSON `value`. A read accepts `key`. Each read edge requires a JSON reply channel from the memory node to the requesting agent.
+Every request edge into a managed memory node must use `codec: mcp` and declare `memory_operations`. The mapping associates each allowed operation with `write` or `read`, such as `put: write` and `get: read`. The normal operation capability check applies to both. A write accepts `key` and a JSON `value`. A read accepts `key`. Each read edge requires a JSON reply channel from the memory node to the requesting agent.
 
 When the memory node receives an admitted write, the gateway atomically updates the key to refer to the signed, delivered write record. The record preserves the body, provenance, sensitivity, capabilities, and both taint tracks after the writing flow closes. When the memory node receives a read, the gateway binds the read to the version available at delivery. A retry keeps that binding even after another flow overwrites the key.
+
+Revocation makes the writing flow’s stored versions unavailable. A new read returns a miss if the current version came from a revoked flow. For a read already bound to that version, the gateway refuses to create, deliver, or release the reply for review. A new write can replace the unavailable version.
 
 The memory node calls `/v1/memory/reply` with the delivered read message ID, the reply edge, and a request ID. The gateway constructs the reply from the bound record and sends it through the normal mediation path. The reply includes `key`, `found`, and, on a hit, `value`. Its parents include the signed write record, and its label joins the write label with the current flow’s inputs. Only the original requester can receive the reply over the configured return channel.
 

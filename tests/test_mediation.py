@@ -4,7 +4,7 @@ import unittest
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import patch
 from urllib import request
 
@@ -161,8 +161,30 @@ class Mediation(unittest.TestCase):
         self.assertEqual(frame["action"], "redact")
         self.assertGreaterEqual(frame["label"]["floor"], self.policy.detector.threshold)
 
-    def test_memory_reply_inherits_the_pinned_write_across_flows(self):
+    def test_managed_memory_requires_the_mcp_codec(self):
         raw = yaml.safe_load((ROOT / "config" / "walkthrough.yaml").read_text())
+        raw["capabilities"].append("memory.write")
+        raw["nodes"]["planner"]["grants"].append("memory.write")
+        raw["nodes"]["memory"] = {"type": "M", "identity": "spiffe://agentguard.local/memory"}
+        edge = {
+            "source": "planner", "target": "memory", "codec": "openai-tool",
+            "p": .5, "q": .9, "cost": 2, "latency_ms": 1, "operations": {"put": ["memory.write"]},
+        }
+        raw["edges"]["memory_request"] = edge
+        self.assertNotIn("memory", compile_policy(raw).managed_memories)
+        for mapping in ({}, {"put": "write"}):
+            with self.subTest(mapping=mapping), self.assertRaisesRegex(
+                Invalid, "memory_operations on memory_request requires the MCP codec",
+            ):
+                edge["memory_operations"] = mapping
+                compile_policy(raw)
+        edge["codec"] = "mcp"
+        self.assertIn("memory", compile_policy(raw).managed_memories)
+
+    def _use_memory_policy(self, *, max_pending_reviews=None, **result_options):
+        raw = yaml.safe_load((ROOT / "config" / "walkthrough.yaml").read_text())
+        if max_pending_reviews is not None:
+            raw["limits"]["max_pending_reviews"] = max_pending_reviews
         raw["capabilities"].extend(["fixture.write", "fixture.extra"])
         raw["nodes"]["reviewer"]["grants"].append("fixture.write")
         raw["nodes"]["reviewer"]["prior"] = .22
@@ -186,8 +208,12 @@ class Mediation(unittest.TestCase):
         }
         raw["edges"]["memory_result"] = {
             **base_edge, "source": "memory", "target": "planner", "codec": "json", "operations": {"message": []},
+            **result_options,
         }
         self._use_policy(raw)
+
+    def test_memory_reply_inherits_the_pinned_write_across_flows(self):
+        self._use_memory_policy()
         url = self._running(gateway_server(self.mediator, ("127.0.0.1", 0), self._tls("gateway", server_tls)))
         writer, reader, agent, memory = (
             GatewayClient(url, self._tls(f"node-{name}", client_tls))
@@ -232,6 +258,131 @@ class Mediation(unittest.TestCase):
         self.assertEqual(evidence["label"]["capabilities"], ["fixture.read"])
         self.assertCountEqual(evidence["label"]["provenance"], ["reviewer", "operator", "planner", "memory"])
         self.assertAlmostEqual(evidence["label"]["floor"], .2278)
+
+    @staticmethod
+    def _catalog_command(name, arguments):
+        return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}
+
+    def _write_catalog(self, request, generation):
+        flow = self.mediator.open_flow("reviewer", request)["flow"]
+        seed = self.mediator.emit("reviewer", flow, "trusted", "start", {"text": "Catalog update"})
+        self.mediator.receive("planner", seed["message"])
+        note = self.mediator.emit("planner", flow, "memory_request", "write",
+                                  self._catalog_command("put", {"key": "catalog", "value": generation}))
+        self.mediator.receive("memory", note["message"])
+        return flow
+
+    def _read_catalog(self, request):
+        flow = self.mediator.open_flow("operator", request)["flow"]
+        seed = self.mediator.emit("operator", flow, "operator_input", "start", {"text": "Catalog request"})
+        self.mediator.receive("planner", seed["message"])
+        lookup = self.mediator.emit("planner", flow, "memory_request", "read",
+                                    self._catalog_command("get", {"key": "catalog"}))
+        self.mediator.receive("memory", lookup["message"])
+        return lookup["message"]
+
+    def _reply_with_catalog(self, read, request="reply"):
+        return self.mediator.memory_reply("memory", read, "memory_result", request)
+
+    def _revoke_catalog_writer(self, flow):
+        self.scores.scores["judge"] = .99
+        self.assertEqual(self.lookup(flow)["status"], "blocked")
+        self.scores.scores["judge"] = .1
+
+    def test_catalog_drops_revoked_versions_and_blocks_pending_replies(self):
+        self._use_memory_policy()
+        writer = self._write_catalog("revoked-writer", 1)
+        read = self._read_catalog("pinned-read")
+        reply = self._reply_with_catalog(read)
+        self.assertEqual(self.mediator.inbox("planner", 1), [
+            {"message": reply["message"], "flow": reply["flow"]},
+        ])
+
+        self._revoke_catalog_writer(writer)
+        self.assertFalse(self.mediator.inbox("planner", 8))
+        with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+            self._reply_with_catalog(read)
+        with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+            self.mediator.receive("planner", reply["message"])
+
+        missed = self._reply_with_catalog(self._read_catalog("read-after-revocation"))
+        self.assertEqual(self.mediator.receive("planner", missed["message"])["body"],
+                         {"key": "catalog", "found": False})
+        replacement = self._write_catalog("replacement-writer", 2)
+        self.mediator.close_flow("reviewer", replacement)
+        fresh = self._reply_with_catalog(self._read_catalog("read-after-replacement"))
+        self.assertEqual(self.mediator.inbox("planner", 1), [
+            {"message": fresh["message"], "flow": fresh["flow"]},
+        ])
+        self.assertEqual(self.mediator.receive("planner", fresh["message"])["body"],
+                         {"key": "catalog", "found": True, "value": 2})
+        with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+            self._reply_with_catalog(read, "retry-after-replacement")
+
+    def test_revocation_during_memory_reply_inspection_prevents_commit(self):
+        self._use_memory_policy(mandatory=True)
+        writer = self._write_catalog("in-flight-writer", 1)
+        read = self._read_catalog("in-flight-read")
+        replacement = self._write_catalog("healthy-replacement", 2)
+        self.mediator.close_flow("reviewer", replacement)
+        started, proceed = Event(), Event()
+        inspect = self.mediator.detector.inspect
+
+        def inspect_with_barrier(payload, mandatory):
+            if payload == canonical({"key": "catalog", "found": True, "value": 1}):
+                started.set()
+                if not proceed.wait(timeout=5):
+                    raise AssertionError("catalog inspection did not resume")
+            return inspect(payload, mandatory)
+
+        with (patch.object(self.mediator.detector, "inspect", side_effect=inspect_with_barrier),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            pending = pool.submit(self._reply_with_catalog, read)
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                self._revoke_catalog_writer(writer)
+            finally:
+                proceed.set()
+            with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+                pending.result(timeout=5)
+        self.assertFalse(self.mediator.inbox("planner", 8))
+        fresh = self._reply_with_catalog(self._read_catalog("read-after-interruption"))
+        self.assertEqual(self.mediator.receive("planner", fresh["message"])["body"]["value"], 2)
+
+    def test_revoked_memory_reply_cannot_be_reviewed_and_frees_review_capacity(self):
+        self._use_memory_policy(max_pending_reviews=1, reviewer="reviewer", always_review=True)
+        writer = self._write_catalog("gated-writer", 1)
+        reply = self._reply_with_catalog(self._read_catalog("gated-read"))
+        self.assertEqual(self.mediator.list_reviews("reviewer", 1), [reply])
+        preview = self.mediator.inspect_review("reviewer", reply["message"])
+
+        self._revoke_catalog_writer(writer)
+        self.assertFalse(self.mediator.list_reviews("reviewer", 1))
+        with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+            self.mediator.inspect_review("reviewer", reply["message"])
+        with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+            self.mediator.review("reviewer", reply["message"], preview["body_hash"], True)
+
+        fresh = self._reply_with_catalog(self._read_catalog("safe-gated-read"))
+        self.assertEqual(self.mediator.list_reviews("reviewer", 1), [fresh])
+        self.assertEqual(self.mediator.inspect_review("reviewer", fresh["message"])["body"],
+                         {"key": "catalog", "found": False})
+
+    def test_replayed_memory_reply_cannot_return_a_revoked_write(self):
+        self._use_memory_policy(checkpoint=True)
+        writer = self._write_catalog("checkpoint-writer", 1)
+        reply = self._reply_with_catalog(self._read_catalog("checkpoint-read"))
+        self.mediator.receive("planner", reply["message"])
+        self._revoke_catalog_writer(reply["flow"])
+        replay = self.mediator.replay("reviewer", reply["message"], "reviewed-replay")
+
+        self._revoke_catalog_writer(writer)
+        with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+            self.mediator.receive("planner", replay["message"])
+        with self.assertRaisesRegex(Conflict, "stored memory version was revoked"):
+            self.mediator.replay("reviewer", reply["message"], "another-replay")
+        self.assertFalse(self.mediator.inbox("planner", 1))
 
     def test_quarantine_blocks_pending_branches_and_replay_preserves_label(self):
         flow, entry = self.path()

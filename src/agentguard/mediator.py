@@ -11,6 +11,17 @@ from .domain import Action, Conflict, Forbidden, Invalid, Label, Unavailable, ca
 from .store import State
 
 
+_READABLE_MEMORY_REPLY = """
+NOT EXISTS (
+    SELECT 1 FROM memory_reads r
+    JOIN messages w ON w.id=r.write_message
+    JOIN flows wf ON wf.id=w.flow
+    WHERE r.request_message=agentguard_memory_read(m.frame)
+      AND wf.status='revoked'
+)
+"""
+
+
 class Mediator:
     def __init__(self, state: State, detector: Detector):
         self.state, self.detector = state, detector
@@ -119,6 +130,7 @@ class Mediator:
         evidence = None
         for _ in range(3):
             with self.state.transaction(write=False) as connection:
+                self._memory_version(connection, read_message)
                 receipt, _ = self._emit_checks(connection, actor, flow, request, request_hash)
                 if receipt:
                     return receipt
@@ -126,6 +138,8 @@ class Mediator:
             if edge_name in inspected and evidence is None:
                 evidence = self.detector.inspect(payload.encoded, edge.mandatory)
             with self.state.transaction() as connection:
+                # Inspection can run while another transaction revokes the writer.
+                self._memory_version(connection, read_message)
                 receipt, parents = self._emit_checks(connection, actor, flow, request, request_hash)
                 if receipt:
                     return receipt
@@ -174,7 +188,8 @@ class Mediator:
         if reviewer:
             pending = connection.execute(
                 "SELECT COUNT(*) FROM messages m JOIN flows f ON f.id=m.flow "
-                "WHERE m.reviewer=? AND m.status='gated' AND f.status='active'", (reviewer,),
+                "WHERE m.reviewer=? AND m.status='gated' AND f.status='active' "
+                f"AND {_READABLE_MEMORY_REPLY}", (reviewer,),
             ).fetchone()[0]
             if pending >= self.policy.max_pending_reviews:
                 raise Unavailable("review queue is full")
@@ -231,6 +246,7 @@ class Mediator:
                 for row in connection.execute(
                     "SELECT m.id, m.flow FROM messages m JOIN flows f ON f.id=m.flow "
                     "WHERE m.recipient=? AND m.status='queued' AND m.delivered=0 AND f.status='active' "
+                    f"AND {_READABLE_MEMORY_REPLY} "
                     "ORDER BY m.rowid LIMIT ?", (actor, limit),
                 )
             ]
@@ -246,6 +262,7 @@ class Mediator:
                 raise Forbidden("message unavailable to this workload")
             self._flow(connection, row["flow"])
             frame = self.state.read_frame(row)
+            self._memory_version(connection, frame.get("memory_read"))
             if not row["delivered"]:
                 if self.policy.rules[frame["edge"]].memory_operations:
                     self._consume_memory(connection, frame, row["body"])
@@ -274,13 +291,29 @@ class Mediator:
             self.state.append(connection, "memory_written", {"store": store, "version": message})
         else:
             row = connection.execute(
-                "SELECT write_message FROM memory_items WHERE node=? AND item_key=?", (store, command.key),
+                "SELECT i.write_message FROM memory_items i JOIN messages w ON w.id=i.write_message "
+                "JOIN flows f ON f.id=w.flow WHERE i.node=? AND i.item_key=? AND f.status<>'revoked'",
+                (store, command.key),
             ).fetchone()
             version = row["write_message"] if row else None
             connection.execute("INSERT INTO memory_reads VALUES(?, ?)", (message, version))
             self.state.append(connection, "memory_read_bound", {
                 "store": store, "request": message, "version": version,
             })
+
+    def _memory_version(self, connection, read_message):
+        if read_message is None:
+            return None
+        row = connection.execute(
+            "SELECT r.write_message, f.status FROM memory_reads r "
+            "LEFT JOIN messages w ON w.id=r.write_message LEFT JOIN flows f ON f.id=w.flow "
+            "WHERE r.request_message=?", (read_message,),
+        ).fetchone()
+        if row is None:
+            raise Invalid("memory reply is missing its read binding")
+        if row["status"] == "revoked":
+            raise Conflict("stored memory version was revoked")
+        return row["write_message"]
 
     def memory_reply(self, actor: str, message: str, edge_name: str, request: str) -> dict:
         identifier(message, "read message id")
@@ -289,7 +322,7 @@ class Mediator:
             raise Forbidden("workload is not a managed memory store")
         with self.state.transaction(write=False) as connection:
             read_row = connection.execute(
-                "SELECT m.*, r.write_message FROM memory_reads r JOIN messages m ON m.id=r.request_message "
+                "SELECT m.* FROM memory_reads r JOIN messages m ON m.id=r.request_message "
                 "WHERE m.id=? AND m.recipient=? AND m.delivered=1", (message, actor),
             ).fetchone()
             if read_row is None:
@@ -300,7 +333,7 @@ class Mediator:
             read_command = self._memory_command(read, read_row["body"])
             if read_command.mode != "read":
                 raise Invalid("memory reply requires a read operation")
-            version = read_row["write_message"]
+            version = self._memory_version(connection, message)
             stored = None
             body = {"key": read_command.key, "found": version is not None}
             if version is not None:
@@ -322,6 +355,7 @@ class Mediator:
                 for row in connection.execute(
                     "SELECT m.* FROM messages m JOIN flows f ON f.id=m.flow "
                     "WHERE m.reviewer=? AND m.status='gated' AND f.status='active' "
+                    f"AND {_READABLE_MEMORY_REPLY} "
                     "ORDER BY m.rowid LIMIT ?", (actor, limit),
                 )
             ]
@@ -338,6 +372,7 @@ class Mediator:
         original_level = frame.get("review", {}).get("prior_sensitivity", label.sensitivity)
         if original_level > self._node(actor).clearance:
             raise Forbidden("reviewer clearance is below the message sensitivity")
+        self._memory_version(connection, frame.get("memory_read"))
         return row, frame, label
 
     def inspect_review(self, actor: str, message: str) -> dict:
@@ -403,6 +438,7 @@ class Mediator:
                 raise Forbidden("checkpoint is outside the reviewer's replay policy")
             if self._flow(connection, source["flow"], active=False)["status"] != "revoked":
                 raise Conflict("only a revoked flow can be replayed")
+            self._memory_version(connection, source.get("memory_read"))
             prior = connection.execute(
                 "SELECT id FROM flows WHERE owner=? AND request=?", (actor, request)
             ).fetchone()

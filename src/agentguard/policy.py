@@ -235,6 +235,8 @@ def compile_policy(data: dict) -> Policy:
         codec = spec["codec"]
         if codec not in ("json", "a2a", "openai-tool", "mcp"):
             raise Invalid(f"unknown codec on {edge_id}")
+        if "memory_operations" in spec and codec != "mcp":
+            raise Invalid(f"memory_operations on {edge_id} requires the MCP codec")
         if kind in {"a2t", "a2m"} and codec not in {"openai-tool", "mcp"}:
             raise Invalid(f"tool and memory requests require an operation codec on {edge_id}")
         operation_specs = _keys(spec["operations"])

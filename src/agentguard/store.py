@@ -80,6 +80,13 @@ def timestamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def _memory_read_id(frame: bytes) -> str | None:
+    # Frames are canonical JSON. Avoid parsing ordinary messages in queue scans.
+    if b'"memory_read":' in frame:
+        return parse_json(frame).get("memory_read")
+    return None
+
+
 class State:
     def __init__(self, path: str | Path, policy: Policy, signer: Signer):
         self.path = Path(path)
@@ -107,6 +114,7 @@ class State:
         connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         try:
             connection.row_factory = sqlite3.Row
+            connection.create_function("agentguard_memory_read", 1, _memory_read_id, deterministic=True)
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA synchronous=FULL")
             yield connection

@@ -1,4 +1,4 @@
-# AgentGuard
+# AgentGuard LLM
 
 <p align="center">
   <a href="docs/protocol.md"><img src="https://img.shields.io/badge/Docs-Protocol-0284C7?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white" alt="Docs | Protocol" height="32"></a>
@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://agllm.vercel.app/">Project website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#hardware">Hardware</a> ·
   <a href="#placement-and-adaptation-checks">Placement checks</a> ·
@@ -38,7 +39,7 @@ This repository is a Python reference implementation of the mediation rules, ins
 >
 > Md Tahmid Rashid and Md Jawad Siddique
 
-We will link the arXiv preprint here once it is posted. [Cite the software](CITATION.cff)
+Our paper was accepted at IEEE INFOCOM 2027. We will link the arXiv preprint here once it is posted. [Cite the software](CITATION.cff)
 
 ## Hardware
 
@@ -98,8 +99,8 @@ The verified core environment used Python 3.12, cryptography 49.0.0, PyYAML 6.0.
 Clone the repository and run the commands for your platform. Keep runtime state on a local disk with file locking for SQLite WAL.
 
 ```sh
-git clone https://github.com/tahmidaxe/agentguard-infocom.git
-cd agentguard-infocom
+git clone https://github.com/tahmidaxe/agentguard-infocom.git AgentGuard-LLM
+cd AgentGuard-LLM
 ```
 
 ### Windows PowerShell
