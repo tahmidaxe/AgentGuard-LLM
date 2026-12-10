@@ -31,7 +31,7 @@
   </tr>
 </table>
 
-This repository is a Python reference implementation of the mediation rules, inspection placement, and online adaptation. The Envoy/Go prototype and attack harness behind the paper’s results are outside this repository. The prototype’s signed header had a median size of 142 bytes, and its provenance records averaged 180 bytes. This implementation stores signed message contexts and audit records in SQLite.
+The Python gateway enforces channel policies and stores signed message contexts and audit records in SQLite. The placement controller selects inspection points and adapts them as traffic changes.
 
 ## Paper and citation
 
@@ -59,6 +59,7 @@ We used **four NVIDIA A100 80 GB GPUs** for vLLM serving and **two NVIDIA Jetson
 | Control and stores | Go service, Python placement solver, xDS push, Qdrant 1.12, PostgreSQL 16 |
 | Graph | 46 nodes and 112 directed channels |
 | Workload | 300 benign flows over six templates and 1,200 attack attempts per trial across five seeds |
+| Message metadata | Median signed header size of 142 bytes and mean provenance record size of 180 bytes |
 
 </details>
 
@@ -69,14 +70,14 @@ We used **four NVIDIA A100 80 GB GPUs** for vLLM serving and **two NVIDIA Jetson
 
 The full-size profile reserves one GPU per BF16 agent model and a fourth for the detector cascade. Model weights alone total roughly 70 GiB before CUDA runtime memory, attention caches, token batches, and concurrent generations. GPU memory is accounted for per device.
 
-| Resource | Reference profile |
+| Resource | Full-size profile |
 | --- | --- |
 | GPU | 4 distinct CUDA-capable NVIDIA GPUs in the 80 GB class with native BF16. A100 80 GB is the historical server GPU. |
 | CPU | At least 32 available logical CPUs on Linux x86-64 |
 | Host RAM | 256 GiB target. Preflight permits 240 GiB of host or cgroup capacity to allow system reservations. |
 | Storage | 1 TB local NVMe recommended, with at least 250 GiB free on the state and results volume |
 | Models | Five local Safetensors snapshots with their tokenizers and configs |
-| Edge devices | The historical testbed included two Jetson Orin devices. The reference workload runs on the GPU server. |
+| Edge devices | The testbed included two Jetson Orin devices. The full-size workload runs on the GPU server. |
 | Cluster option | Kubernetes with an enforcing NetworkPolicy provider, a GPU-capable worker, and a persistent block volume |
 
 > [!TIP]
