@@ -99,7 +99,7 @@ The verified core environment used Python 3.12, cryptography 49.0.0, PyYAML 6.0.
 Clone the repository and run the commands for your platform. Keep runtime state on a local disk with file locking for SQLite WAL.
 
 ```sh
-git clone https://github.com/tahmidaxe/agentguard-infocom.git AgentGuard-LLM
+git clone https://github.com/tahmidaxe/AgentGuard-LLM.git
 cd AgentGuard-LLM
 ```
 
