@@ -1,19 +1,34 @@
 # AgentGuard
 
-**Zero-trust communication for networked LLM agents**
+<p align="center">
+  <a href="docs/protocol.md"><img src="https://img.shields.io/badge/Docs-Protocol-0284C7?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white" alt="Docs | Protocol" height="32"></a>
+  <a href="#dependencies"><img src="https://img.shields.io/badge/Python-3.12%2B-306998?style=for-the-badge&amp;logo=python&amp;logoColor=white" alt="Python | 3.12+" height="32"></a>
+  <a href="#run-the-full-size-gpu-workload"><img src="https://img.shields.io/badge/Inference-CUDA-4A7A16?style=for-the-badge&amp;logo=nvidia&amp;logoColor=white" alt="Inference | CUDA" height="32"></a>
+  <a href="docs/deployment.md"><img src="https://img.shields.io/badge/Deploy-Kubernetes-4F46E5?style=for-the-badge&amp;logo=kubernetes&amp;logoColor=white" alt="Deploy | Kubernetes" height="32"></a>
+</p>
 
-AgentGuard mediates messages between LLM agents, tools, memory services, external ingress, and human reviewers. It propagates message labels through a mutual-TLS gateway, stores signed provenance in SQLite, and adapts inspection placement under compute and latency limits. [Protocol, design, and API](docs/protocol.md)
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#hardware">Hardware</a> ·
+  <a href="#placement-and-adaptation-checks">Placement checks</a> ·
+  <a href="#paper-and-citation">Paper &amp; citation</a>
+</p>
 
-| Start here | What you can do |
-| --- | --- |
-| [Quick start](#quick-start) | Run the authenticated walkthrough and check the core package on a CPU. |
-| [Placement and adaptation checks](#placement-and-adaptation-checks) | Exercise the placement solver and online controller on a generated topology. |
-| [Full-size GPU workload](#run-the-full-size-gpu-workload) | Serve three agent models and the CUDA detector cascade. |
-| [Kubernetes deployment](#kubernetes-deployment) | Run the gateway and detector on a cluster. |
-| [Paper and citation](#paper-and-citation) | Find the paper title, authors, and software citation metadata. |
+<h3 align="center">Zero-trust communication for networked LLM agents</h3>
 
-> [!IMPORTANT]
-> The **full-size workload** requires a Linux x86-64 server with **four 80 GB-class NVIDIA GPUs**, at least **32 logical CPUs**, and a target of **256 GiB of RAM**. [Full hardware requirements](#full-size-hardware-requirements)
+<p align="center">
+  AgentGuard mediates communication among agents, tools, memory stores, external ingress, and human reviewers.
+  It carries security labels across hops, records signed provenance, and places inspection within compute and latency budgets.
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center">🛡️<br><strong>Mutual-TLS mediation</strong></td>
+    <td align="center">🏷️<br><strong>Message labels</strong></td>
+    <td align="center">🎯<br><strong>Risk-aware inspection</strong></td>
+    <td align="center">🧾<br><strong>Signed provenance</strong></td>
+  </tr>
+</table>
 
 ## Paper and citation
 
@@ -45,6 +60,9 @@ We used **four NVIDIA A100 80 GB GPUs** for vLLM serving and **two NVIDIA Jetson
 </details>
 
 ### Full-size hardware requirements
+
+> [!IMPORTANT]
+> The **full-size workload** requires a Linux x86-64 server with **four 80 GB-class NVIDIA GPUs**, at least **32 logical CPUs**, and a target of **256 GiB of RAM**.
 
 The full-size profile reserves one GPU per BF16 agent model and a fourth for the detector cascade. Model weights alone total roughly 70 GiB before CUDA runtime memory, attention caches, token batches, and concurrent generations. GPU memory is accounted for per device.
 
