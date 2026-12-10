@@ -39,7 +39,9 @@ The Python gateway enforces channel policies and stores signed message contexts 
 >
 > Md Tahmid Rashid and Md Jawad Siddique
 
-Our paper was accepted at IEEE INFOCOM 2027. We will link the arXiv preprint here once it is posted. [Cite the software](CITATION.cff)
+Our paper was accepted at IEEE INFOCOM 2027. We will link the arXiv preprint here once it is posted.
+
+[Read the paper (PDF)](AgentGuard_LLM.pdf) · [Cite the software](CITATION.cff)
 
 ## Hardware
 
